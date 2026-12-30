@@ -1,4 +1,4 @@
-import { addShapes, editableShapes, findShape, newShape, updateShapes } from '../core/document';
+import { addShapes, editableShapes, findShape, newShape, refitStyle, updateShapes } from '../core/document';
 import { type Vec, constrainAngle, sub } from '../core/geom';
 import { type Anchor, type SubPath, corner, moveHandle, reversePath } from '../core/path';
 import { NO_SNAP, type Snap } from '../core/snap';
@@ -10,6 +10,8 @@ import { type Tool, type ToolEvent, isDrag, isNear, snapped } from './tool';
 interface Active {
   readonly shape: string;
   readonly sub: number;
+  /** Started by this tool, as opposed to resumed: its gradient still follows its bounds. */
+  readonly fresh: boolean;
 }
 
 /**
@@ -139,9 +141,12 @@ export class PenTool implements Tool {
   }
 
   private setPath(path: SubPath): void {
-    const { shape, sub: i } = this.active!;
+    const { shape, sub: i, fresh } = this.active!;
     this.editor.preview(
-      updateShapes(this.editor.doc, new Set([shape]), (s) => ({ ...s, subpaths: s.subpaths.with(i, path) })),
+      updateShapes(this.editor.doc, new Set([shape]), (s) => {
+        const subpaths = s.subpaths.with(i, path);
+        return { ...s, subpaths, style: fresh ? refitStyle(s.style, subpaths) : s.style };
+      }),
     );
   }
 
@@ -163,7 +168,7 @@ export class PenTool implements Tool {
     if (!layer) return;
     const p = this.locate(e);
     const shape = newShape([{ anchors: [corner(p)], closed: false }], editor.style);
-    this.active = { shape: shape.id, sub: 0 };
+    this.active = { shape: shape.id, sub: 0, fresh: true };
     this.drag = { index: 0, from: p, closing: false };
     editor.preview(addShapes(editor.doc, layer.id, [shape]));
     editor.select([shape.id]);
@@ -172,12 +177,13 @@ export class PenTool implements Tool {
   private resume(e: ToolEvent): boolean {
     const { editor } = this;
     for (const s of editableShapes(editor.doc).reverse()) {
+      if (s.text) continue;
       for (const [i, path] of s.subpaths.entries()) {
         if (path.closed || path.anchors.length === 0) continue;
         const atEnd = isNear(editor, path.anchors[path.anchors.length - 1].p, e.p, e.touch);
         const atStart = isNear(editor, path.anchors[0].p, e.p, e.touch);
         if (!atEnd && !atStart) continue;
-        this.active = { shape: s.id, sub: i };
+        this.active = { shape: s.id, sub: i, fresh: false };
         editor.select([s.id]);
         if (!atEnd) this.setPath(reversePath(path));
         return true;

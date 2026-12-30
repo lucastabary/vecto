@@ -1,7 +1,16 @@
 import { render } from 'preact';
 import { newDoc } from './core/document';
 import { Editor } from './editor';
-import { lastDoc, loadSettings, requestPersistence, saveDoc, saveSettings } from './storage';
+import { initFonts } from './fonts';
+import {
+  collectImages,
+  lastDoc,
+  loadSettings,
+  onBlocked,
+  requestPersistence,
+  saveDoc,
+  saveSettings,
+} from './storage';
 import './style.css';
 import { Toolbox } from './tools/toolbox';
 import { App } from './ui/app';
@@ -28,11 +37,17 @@ function autosave(editor: Editor): void {
     timer = window.setTimeout(save, AUTOSAVE_MS);
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') save();
+    if (document.visibilityState !== 'hidden') return;
+    if (editor.editingText) editor.finishText();
+    save();
   });
 }
 
 async function start(): Promise<void> {
+  const root = document.getElementById('app')!;
+  onBlocked(() => {
+    root.innerHTML = '<p class="blocked">Close the other Vecto windows to finish the update.</p>';
+  });
   // Without storage (private browsing, for instance) the app still works.
   const stored = await lastDoc().catch(() => null);
   const editor = new Editor(stored ?? newDoc());
@@ -45,8 +60,11 @@ async function start(): Promise<void> {
     if (editor.settings !== settings) saveSettings((settings = editor.settings));
   });
 
+  void initFonts();
+  void collectImages().catch(() => {});
   requestPersistence();
-  render(<App editor={editor} toolbox={toolbox} />, document.getElementById('app')!);
+  root.replaceChildren();
+  render(<App editor={editor} toolbox={toolbox} />, root);
 }
 
 void start();

@@ -7,6 +7,7 @@ import {
   pickShape,
   shapeTouchesBox,
   shapesBounds,
+  transformShape,
   updateShapes,
 } from '../core/document';
 import {
@@ -26,7 +27,7 @@ import {
   vec,
 } from '../core/geom';
 import { NO_SNAP, type Snap, type SnapTargets, snapBox } from '../core/snap';
-import { type Editor, transformShape } from '../editor';
+import type { Editor } from '../editor';
 import {
   type Grip,
   drawBox,

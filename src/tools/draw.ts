@@ -1,7 +1,8 @@
 import { addShapes, newShape } from '../core/document';
 import { type Sample, brushOutline, fitPath } from '../core/fit';
 import { type Box, type Vec, boxOf, vec } from '../core/geom';
-import { type SubPath, ellipsePath, rectPath } from '../core/path';
+import { solidOf } from '../core/paint';
+import { type SubPath, corner, ellipsePath, rectPath } from '../core/path';
 import { NO_SNAP, type Snap, type SnapTargets } from '../core/snap';
 import type { Editor } from '../editor';
 import { drawGuides, drawLabel, formatSize, gripPoint } from '../render/overlay';
@@ -96,7 +97,7 @@ export class FreehandTool implements Tool {
   /** The brush paints with the stroke colour, or the fill when there is no stroke. */
   private get ink(): string {
     const { stroke, fill } = this.editor.style;
-    return stroke ?? fill ?? '#1b1d22';
+    return stroke ?? solidOf(fill) ?? '#1b1d22';
   }
 
   /** Full-pressure width. A brush as thin as a normal outline would not show pressure. */
@@ -166,5 +167,69 @@ export class FreehandTool implements Tool {
       ctx.stroke();
     }
     ctx.restore();
+  }
+}
+
+/** Vector eraser: removes what it covers when the pen is lifted. */
+export class EraserTool implements Tool {
+  readonly continuous = true;
+  private points: Vec[] = [];
+  private pointer: Vec | null = null;
+
+  constructor(private readonly editor: Editor) {}
+
+  down(e: ToolEvent): void {
+    this.points = [e.p];
+    this.pointer = e.p;
+    this.editor.changed();
+  }
+
+  move(e: ToolEvent): void {
+    this.points.push(e.p);
+    this.pointer = e.p;
+    this.editor.changed();
+  }
+
+  up(): void {
+    const { editor, points } = this;
+    this.points = [];
+    this.pointer = null;
+    editor.changed();
+    if (points.length === 0) return;
+    const path = fitPath(points, 1 / editor.view.zoom) ?? { anchors: [corner(points[0])], closed: false };
+    void editor.erase(path);
+  }
+
+  cancel(): void {
+    this.points = [];
+    this.pointer = null;
+    this.editor.changed();
+  }
+
+  hover(e: ToolEvent | null): void {
+    this.pointer = e?.p ?? null;
+    this.editor.changed();
+  }
+
+  overlay(ctx: CanvasRenderingContext2D): void {
+    const { editor, points, pointer } = this;
+    const size = editor.settings.eraserSize * editor.view.zoom;
+    if (points.length > 0) {
+      ctx.beginPath();
+      points.map((p) => editor.toScreen(p)).forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.strokeStyle = 'rgba(229, 57, 127, 0.45)';
+      ctx.lineWidth = size;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+    if (pointer) {
+      const p = editor.toScreen(pointer);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, size / 2, 0, 2 * Math.PI);
+      ctx.strokeStyle = '#e5397f';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
   }
 }

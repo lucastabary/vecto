@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { type Doc, newDoc } from '../core/document';
+import { type Doc, addShapes, newDoc } from '../core/document';
 import { toSvg } from '../core/svg';
 import type { Editor } from '../editor';
-import { deserialize, exportBackup } from '../files';
+import { exportBackup, openBackup } from '../files';
 import { type StoredDoc, deleteDoc, listDocs, saveDoc } from '../storage';
 import { IconButton, TextButton } from './controls';
 
@@ -24,7 +24,15 @@ function Thumbnail({ doc }: { doc: Doc }) {
   return <img src={url} alt="" draggable={false} />;
 }
 
-/** Dialog that lists the stored drawings, creates new ones and reads backups. */
+/** New drawing with the size and content of an SVG file. */
+async function openSvg(text: string, fileName: string): Promise<Doc> {
+  const { importSvg } = await import('../svg-import');
+  const { width, height, shapes } = importSvg(text);
+  const doc = newDoc(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
+  return { ...addShapes(doc, doc.layers[0].id, shapes), name: fileName.replace(/\.svg$/i, '') };
+}
+
+/** Dialog that lists the stored drawings, creates new ones and opens files. */
 export function Drawings({ editor, onClose }: { editor: Editor; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -46,7 +54,8 @@ export function Drawings({ editor, onClose }: { editor: Editor; onClose: () => v
   const importFile = async (file: File | undefined) => {
     if (!file) return;
     try {
-      await open(deserialize(await file.text()));
+      const text = await file.text();
+      await open(/\.svg$/i.test(file.name) ? await openSvg(text, file.name) : await openBackup(text));
     } catch (error) {
       onClose();
       editor.notify((error as Error).message);
@@ -71,13 +80,13 @@ export function Drawings({ editor, onClose }: { editor: Editor; onClose: () => v
             New {name} ({w} × {h})
           </TextButton>
         ))}
-        <TextButton onClick={() => picker.current!.click()}>Open a backup</TextButton>
+        <TextButton onClick={() => picker.current!.click()}>Open a file</TextButton>
         <TextButton onClick={() => void exportBackup(editor.doc)}>Back up this drawing</TextButton>
       </div>
       <input
         ref={picker}
         type="file"
-        accept=".json,application/json"
+        accept=".json,.svg,application/json,image/svg+xml"
         hidden
         onChange={(e) => void importFile(e.currentTarget.files?.[0])}
       />

@@ -92,6 +92,18 @@ export const apply = (m: Matrix, p: Vec): Vec => ({
   y: m.b * p.x + m.d * p.y + m.f,
 });
 
+/** Apply `n` first, then `m`. */
+export const compose = (m: Matrix, n: Matrix): Matrix => ({
+  a: m.a * n.a + m.c * n.b,
+  b: m.b * n.a + m.d * n.b,
+  c: m.a * n.c + m.c * n.d,
+  d: m.b * n.c + m.d * n.d,
+  e: m.a * n.e + m.c * n.f + m.e,
+  f: m.b * n.e + m.d * n.f + m.f,
+});
+
+export const determinant = (m: Matrix): number => m.a * m.d - m.b * m.c;
+
 export const translation = (t: Vec): Matrix => ({ a: 1, b: 0, c: 0, d: 1, e: t.x, f: t.y });
 
 export const scaling = (sx: number, sy: number, o: Vec): Matrix => ({

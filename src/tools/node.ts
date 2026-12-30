@@ -159,7 +159,7 @@ export class NodeTool implements Tool {
   }
 
   private editable(): Shape[] {
-    return editableShapes(this.editor.doc).filter((s) => this.editor.selection.has(s.id));
+    return editableShapes(this.editor.doc).filter((s) => this.editor.selection.has(s.id) && !s.text);
   }
 
   private anchors(): { key: NodeKey; a: Anchor }[] {

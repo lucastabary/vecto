@@ -1,8 +1,11 @@
-import type { BooleanOp } from '../core/boolean';
-import type { Arrange, Style } from '../core/document';
+import { useState } from 'preact/hooks';
+import type { Arrange, BooleanOp, Style } from '../core/document';
 import type { Align, Editor } from '../editor';
 import { IconButton, NumberField, TextButton, TextField } from './controls';
 import type { IconName } from './icons';
+import { Palette, PaintControls } from './paint';
+import { Import } from './reference';
+import { TextSection } from './text';
 
 const ALIGN: [Align, string][] = [
   ['left', 'Align left'],
@@ -26,28 +29,6 @@ const ARRANGE: [Arrange, string][] = [
   ['backward', 'Backward'],
   ['back', 'To back'],
 ];
-
-function PaintField(props: { editor: Editor; label: string; property: 'fill' | 'stroke'; fallback: string }) {
-  const { editor, label, property } = props;
-  const color = editor.currentStyle[property];
-  return (
-    <div class="paint">
-      <span>{label}</span>
-      <input
-        type="color"
-        aria-label={`${label} colour`}
-        class={color ? '' : 'none'}
-        value={color ?? props.fallback}
-        // `input` fires while choosing, `change` when the picker closes: one undo step.
-        onInput={(e) => editor.setStyle({ [property]: e.currentTarget.value }, true)}
-        onChange={() => editor.previewing && editor.commit()}
-      />
-      <TextButton onClick={() => editor.setStyle({ [property]: color ? null : props.fallback })}>
-        {color ? 'Remove' : 'Add'}
-      </TextButton>
-    </div>
-  );
-}
 
 function Choice<K extends 'cap' | 'join'>(props: {
   editor: Editor;
@@ -73,12 +54,36 @@ function Choice<K extends 'cap' | 'join'>(props: {
   );
 }
 
+/** Distance kept between uses: offsets often come in series. */
+function Offset({ editor }: { editor: Editor }) {
+  const [distance, setDistance] = useState(10);
+  const join = editor.currentStyle.join === 'round' ? 'round' : 'miter';
+  return (
+    <div class="offset">
+      <NumberField
+        label="Offset distance, negative to shrink"
+        tag="Offset"
+        min={-5000}
+        max={5000}
+        value={distance}
+        onCommit={setDistance}
+      />
+      <TextButton disabled={distance === 0} onClick={() => void editor.offsetSelection(distance, join)}>
+        Add offset path
+      </TextButton>
+    </div>
+  );
+}
+
 export function Inspector({ editor }: { editor: Editor }) {
   const { doc } = editor;
   const style = editor.currentStyle;
   const box = editor.selectionBounds;
   const count = editor.selection.size;
   const selected = editor.selected;
+  const radius = editor.cornerRadius;
+  const text = count === 1 && selected[0]?.text ? selected[0] : null;
+  const curves = selected.some((s) => s.text) || (radius ?? 0) > 0;
   return (
     <>
       {box ? (
@@ -103,6 +108,16 @@ export function Inspector({ editor }: { editor: Editor }) {
               disabled={box.maxY === box.minY}
               onCommit={(height) => editor.setBounds({ height })}
             />
+            {radius !== null && (
+              <NumberField
+                label="Corner radius"
+                tag="Radius"
+                min={0}
+                max={10000}
+                value={radius}
+                onCommit={(r) => editor.setCornerRadius(r)}
+              />
+            )}
           </div>
           <div class="buttons">
             {ALIGN.map(([how, label]) => (
@@ -155,10 +170,13 @@ export function Inspector({ editor }: { editor: Editor }) {
         </section>
       )}
 
+      {!box && <Import editor={editor} />}
+
+      {text && <TextSection editor={editor} shape={text} />}
+
       <section>
         <h2>Style</h2>
-        <PaintField editor={editor} label="Fill" property="fill" fallback="#f2b84b" />
-        <PaintField editor={editor} label="Stroke" property="stroke" fallback="#1b1d22" />
+        <PaintControls editor={editor} />
         <div class="fields">
           <NumberField
             label="Stroke width"
@@ -181,6 +199,8 @@ export function Inspector({ editor }: { editor: Editor }) {
         <Choice editor={editor} label="Join" property="join" options={['miter', 'round', 'bevel']} />
       </section>
 
+      <Palette editor={editor} />
+
       {count > 0 && (
         <section>
           <h2>Arrange</h2>
@@ -196,11 +216,15 @@ export function Inspector({ editor }: { editor: Editor }) {
             <TextButton disabled={!selected.some((s) => s.group)} onClick={() => editor.ungroup()}>
               Ungroup
             </TextButton>
+            <TextButton disabled={!curves} onClick={() => void editor.convertToCurves()}>
+              Convert to curves
+            </TextButton>
           </div>
+          <Offset editor={editor} />
         </section>
       )}
 
-      {(count > 1 || selected.some((s) => s.subpaths.length > 1)) && (
+      {(count > 1 || selected.some((s) => s.subpaths.length > 1 && !s.text)) && (
         <section>
           <h2>Combine</h2>
           <div class="buttons">
@@ -219,7 +243,7 @@ export function Inspector({ editor }: { editor: Editor }) {
               Make compound
             </TextButton>
             <TextButton
-              disabled={!selected.some((s) => s.subpaths.length > 1)}
+              disabled={!selected.some((s) => s.subpaths.length > 1 && !s.text)}
               onClick={() => editor.releaseCompound()}
             >
               Release

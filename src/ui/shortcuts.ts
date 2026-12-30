@@ -2,7 +2,7 @@ import { vec } from '../core/geom';
 import type { Editor, ToolName } from '../editor';
 import type { Toolbox } from '../tools/toolbox';
 
-export const TOOLS: { name: ToolName; label: string; key: string }[] = [
+export const TOOLS: { name: Exclude<ToolName, 'reference'>; label: string; key: string }[] = [
   { name: 'select', label: 'Select', key: 'v' },
   { name: 'node', label: 'Edit nodes', key: 'a' },
   { name: 'pen', label: 'Pen', key: 'p' },
@@ -10,12 +10,17 @@ export const TOOLS: { name: ToolName; label: string; key: string }[] = [
   { name: 'brush', label: 'Brush', key: 'b' },
   { name: 'rect', label: 'Rectangle', key: 'm' },
   { name: 'ellipse', label: 'Ellipse', key: 'l' },
+  { name: 'text', label: 'Text', key: 't' },
+  { name: 'eraser', label: 'Eraser', key: 'e' },
+  { name: 'knife', label: 'Knife', key: 'k' },
+  { name: 'gradient', label: 'Gradient', key: 'g' },
+  { name: 'eyedropper', label: 'Eyedropper', key: 'i' },
 ];
 
 /** Keyboard shortcuts, for an iPad keyboard or a computer. Returns a cleanup function. */
 export function bindShortcuts(editor: Editor, toolbox: Toolbox): () => void {
   const onKey = (e: KeyboardEvent) => {
-    if (e.target instanceof HTMLInputElement || document.querySelector('dialog[open]')) return;
+    if ((e.target as Element).matches?.('input, textarea, select') || document.querySelector('dialog[open]')) return;
     const action = e.metaKey || e.ctrlKey ? commandFor(e, editor) : keyFor(e, editor, toolbox);
     if (!action) return;
     e.preventDefault();

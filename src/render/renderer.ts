@@ -1,7 +1,9 @@
-import { type Doc, type Shape, shapeBounds } from '../core/document';
-import { type Box, boxesOverlap, inflate } from '../core/geom';
+import { type Doc, type Reference, type Shape, outlineOf, shapeBounds } from '../core/document';
+import { type Box, type Vec, boxesOverlap, determinant, inflate } from '../core/geom';
+import { type Gradient, cssColor, gradientMatrix, isGradient, toHex } from '../core/paint';
 import { toPathData } from '../core/path';
 import type { Editor, Settings, View } from '../editor';
+import { getImage } from '../images';
 import type { Toolbox } from '../tools/toolbox';
 import { ACCENT, drawBounds } from './overlay';
 
@@ -11,7 +13,7 @@ const pathCache = new WeakMap<Shape['subpaths'], Path2D>();
 export function shapePath(s: Shape): Path2D {
   let path = pathCache.get(s.subpaths);
   if (!path) {
-    path = new Path2D(toPathData(s.subpaths));
+    path = new Path2D(toPathData(outlineOf(s)));
     pathCache.set(s.subpaths, path);
   }
   return path;
@@ -27,6 +29,7 @@ export class Renderer {
   private painted: { doc: Doc; view: View; settings: Settings; size: string } | null = null;
   private readonly sceneCtx: CanvasRenderingContext2D;
   private readonly overlayCtx: CanvasRenderingContext2D;
+  private probe: CanvasRenderingContext2D | null = null;
 
   constructor(
     private readonly editor: Editor,
@@ -48,6 +51,23 @@ export class Renderer {
 
   stop(): void {
     cancelAnimationFrame(this.frame);
+  }
+
+  /** Repaint the scene even though the document is the same. */
+  private readonly refresh = (): void => {
+    this.painted = null;
+    this.request();
+  };
+
+  /** Colour of the artwork at a screen position, or null outside of it. */
+  colorAt(p: Vec): string | null {
+    const ratio = window.devicePixelRatio || 1;
+    // Reading from a copy keeps the scene on the GPU.
+    this.probe ??= document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
+    this.probe.canvas.width = this.probe.canvas.height = 1;
+    this.probe.drawImage(this.scene, Math.round(p.x * ratio), Math.round(p.y * ratio), 1, 1, 0, 0, 1, 1);
+    const [r, g, b, a] = this.probe.getImageData(0, 0, 1, 1).data;
+    return a === 0 ? null : toHex([r, g, b]);
   }
 
   private paint(): void {
@@ -86,6 +106,8 @@ export class Renderer {
 
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, doc.width, doc.height);
+    const { reference } = doc;
+    if (reference && !reference.front) this.paintReference(ctx, reference);
     if (settings.grid) this.paintGrid(ctx);
 
     const topLeft = this.editor.toDoc({ x: 0, y: 0 });
@@ -104,6 +126,15 @@ export class Renderer {
         if (b && boxesOverlap(inflate(b, s.style.strokeWidth * 5), visible)) paintShape(ctx, s, ratio);
       }
     }
+    if (reference?.front) this.paintReference(ctx, reference);
+  }
+
+  private paintReference(ctx: CanvasRenderingContext2D, r: Reference): void {
+    const image = r.visible ? getImage(r.image, this.refresh) : null;
+    if (!image) return;
+    ctx.globalAlpha = r.opacity;
+    ctx.drawImage(image, r.box.minX, r.box.minY, r.box.maxX - r.box.minX, r.box.maxY - r.box.minY);
+    ctx.globalAlpha = 1;
   }
 
   private paintGrid(ctx: CanvasRenderingContext2D): void {
@@ -180,10 +211,41 @@ export function paintShape(ctx: CanvasRenderingContext2D, s: Shape, ratio: numbe
   ctx.restore();
 }
 
+/** Path of a shape in the unit frame of its gradient. */
+const framedCache = new WeakMap<Shape, Path2D>();
+
+/** Paint in the frame of the gradient, which gives skewed and elliptic gradients for free. */
+function fillGradient(ctx: CanvasRenderingContext2D, s: Shape, g: Gradient): void {
+  const m = gradientMatrix(g);
+  if (Math.abs(determinant(m)) < 1e-9) {
+    const last = g.stops[g.stops.length - 1];
+    ctx.fillStyle = cssColor(last.color, last.opacity);
+    ctx.fill(shapePath(s), s.fillRule);
+    return;
+  }
+  const frame = new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]);
+  let path = framedCache.get(s);
+  if (!path) {
+    path = new Path2D();
+    path.addPath(shapePath(s), frame.inverse());
+    framedCache.set(s, path);
+  }
+  const paint =
+    g.kind === 'linear' ? ctx.createLinearGradient(0, 0, 1, 0) : ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+  for (const { offset, color, opacity } of g.stops) paint.addColorStop(offset, cssColor(color, opacity));
+  ctx.save();
+  ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+  ctx.fillStyle = paint;
+  ctx.fill(path, s.fillRule);
+  ctx.restore();
+}
+
 function paintOpaque(ctx: CanvasRenderingContext2D, s: Shape): void {
   const { fill, stroke, strokeWidth, cap, join } = s.style;
   const path = shapePath(s);
-  if (fill) {
+  if (isGradient(fill)) {
+    fillGradient(ctx, s, fill);
+  } else if (fill) {
     ctx.fillStyle = fill;
     ctx.fill(path, s.fillRule);
   }

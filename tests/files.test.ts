@@ -8,7 +8,7 @@ const shape = newShape([ellipsePath({ minX: 0, minY: 0, maxX: 10, maxY: 10 })], 
 const doc = addShapes(empty, empty.layers[0].id, [shape]);
 
 test('a backup restores the same drawing under a new id', () => {
-  const copy = deserialize(serialize(doc));
+  const { doc: copy } = deserialize(serialize(doc));
   expect(copy.id).not.toBe(doc.id);
   expect({ ...copy, id: doc.id }).toEqual(doc);
 });

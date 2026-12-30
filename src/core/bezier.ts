@@ -1,4 +1,4 @@
-import { type Box, type Vec, boxOf, dist, lerp } from './geom';
+import { type Box, type Vec, boxOf, dist, lerp, normalize, sub } from './geom';
 
 /** Cubic Bézier segment: start, two control points, end. */
 export type Cubic = readonly [Vec, Vec, Vec, Vec];
@@ -14,6 +14,19 @@ export function pointAt([p0, p1, p2, p3]: Cubic, t: number): Vec {
     y: a * p0.y + b * p1.y + c * p2.y + d * p3.y,
   };
 }
+
+/** First direction that is defined: retracted handles sit on their anchor. */
+const direction = (from: Vec, ...others: Vec[]): Vec =>
+  normalize(sub(others.find((p) => dist(from, p) > 1e-9) ?? from, from));
+
+/** Unit tangents. They are well defined at the ends even without handles. */
+export const startTangent = ([p0, p1, p2, p3]: Cubic): Vec => direction(p0, p1, p2, p3);
+export const endTangent = ([p0, p1, p2, p3]: Cubic): Vec => {
+  const t = direction(p3, p2, p1, p0);
+  return { x: -t.x, y: -t.y };
+};
+export const tangentAt = (c: Cubic, t: number): Vec =>
+  t <= 0 ? startTangent(c) : t >= 1 ? endTangent(c) : startTangent(split(c, t)[1]);
 
 /** De Casteljau subdivision: both halves trace exactly the original curve. */
 export function split([p0, p1, p2, p3]: Cubic, t: number): [Cubic, Cubic] {
