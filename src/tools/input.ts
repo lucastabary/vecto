@@ -70,6 +70,8 @@ export class Input {
   }
 
   private drive(e: PointerEvent): void {
+    // Touching the canvas ends the text being typed, and does nothing else.
+    if (this.editor.editingText) return this.editor.finishText();
     const tool = this.toolbox.current;
     this.driver = { id: e.pointerId, tool };
     tool.down(this.toolEvent(e));
@@ -188,7 +190,7 @@ export class Input {
 
   private onKey = (e: KeyboardEvent): void => {
     // Space must keep typing in fields and pressing the focused button.
-    const busy = e.target instanceof HTMLInputElement || e.target instanceof HTMLButtonElement;
+    const busy = (e.target as Element).matches?.('input, textarea, select, button');
     if (e.code === 'Space' && !busy) {
       this.space = e.type === 'keydown';
       e.preventDefault();

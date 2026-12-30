@@ -1,5 +1,6 @@
 import type { Editor, ToolName } from '../editor';
-import { BoxTool, FreehandTool } from './draw';
+import { BoxTool, EraserTool, FreehandTool } from './draw';
+import { EyedropperTool, GradientTool, KnifeTool, ReferenceTool, TextTool } from './edit';
 import { NodeTool } from './node';
 import { PenTool } from './pen';
 import { SelectTool } from './select';
@@ -19,6 +20,12 @@ export class Toolbox {
       brush: new FreehandTool(editor, true),
       rect: BoxTool.rect(editor),
       ellipse: BoxTool.ellipse(editor),
+      text: new TextTool(editor),
+      eraser: new EraserTool(editor),
+      knife: new KnifeTool(editor),
+      gradient: new GradientTool(editor),
+      eyedropper: new EyedropperTool(editor),
+      reference: new ReferenceTool(editor),
     };
     this.active = editor.tool;
     editor.subscribe(() => {

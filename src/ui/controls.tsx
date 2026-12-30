@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useRef, useState } from 'preact/hooks';
 import { Icon, type IconName } from './icons';
 
 export function IconButton(props: {
@@ -40,10 +40,33 @@ export const TextButton = (props: {
   </button>
 );
 
+/** Button that opens the file picker. */
+export function FileButton(props: { accept: string; onFile: (file: File) => void; children: ComponentChildren }) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <TextButton onClick={() => input.current!.click()}>{props.children}</TextButton>
+      <input
+        ref={input}
+        type="file"
+        accept={props.accept}
+        hidden
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0];
+          e.currentTarget.value = ''; // so that the same file can be chosen again
+          if (file) props.onFile(file);
+        }}
+      />
+    </>
+  );
+}
+
 /** Text field that only reports its value once editing is over. Escape restores it. */
 function useDraft(value: string, commit: (text: string) => void) {
-  const [draft, setDraft] = useState<string | null>(null);
-  useEffect(() => setDraft(null), [value]);
+  // A draft only holds for the value it was started from: it is dropped when that one changes.
+  const [state, setState] = useState<{ from: string; text: string } | null>(null);
+  const draft = state?.from === value ? state.text : null;
+  const setDraft = (text: string | null) => setState(text === null ? null : { from: value, text });
   return {
     value: draft ?? value,
     onInput: (e: { currentTarget: HTMLInputElement }) => setDraft(e.currentTarget.value),

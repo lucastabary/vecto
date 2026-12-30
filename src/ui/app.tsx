@@ -1,14 +1,15 @@
 import { useEffect, useReducer, useRef, useState } from 'preact/hooks';
 import type { Editor } from '../editor';
-import { exportSvg } from '../files';
 import { Renderer } from '../render/renderer';
 import { Input } from '../tools/input';
 import type { Toolbox } from '../tools/toolbox';
-import { IconButton, TextButton } from './controls';
+import { IconButton, NumberField, TextButton } from './controls';
 import { Drawings } from './drawings';
+import { ExportDialog } from './export';
 import { Inspector } from './inspector';
 import { Layers } from './layers';
 import { TOOLS, bindShortcuts } from './shortcuts';
+import { TextEditor } from './text';
 
 /** Re-render when the editor changes, at most once per display frame. */
 function useEditorUpdates(editor: Editor): void {
@@ -38,6 +39,7 @@ function Surface({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
     const element = container.current!;
     const renderer = new Renderer(editor, toolbox, scene.current!, overlay.current!);
     const input = new Input(editor, toolbox, element);
+    editor.colorAt = (p) => renderer.colorAt(p);
     const unsubscribe = editor.subscribe(renderer.request);
     const unbind = bindShortcuts(editor, toolbox);
     const observer = new ResizeObserver(() => {
@@ -84,13 +86,14 @@ function Modifier(props: { editor: Editor; name: 'shift' | 'alt'; label: string 
   );
 }
 
-const SHIFT_HINT = { select: 'Add / lock', node: 'Add / 45°', pen: '45°', rect: 'Square', ellipse: 'Circle' };
+const SHIFT_HINT = { select: 'Add / lock', node: 'Add / 45°', pen: '45°', rect: 'Square', ellipse: 'Circle', knife: '45°', gradient: '45°' };
 const ALT_HINT = {
   select: 'Copy / centre',
   node: 'Break handle',
   pen: 'Break handle',
   rect: 'From centre',
   ellipse: 'From centre',
+  eyedropper: 'Whole style',
 };
 
 function ContextBar({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
@@ -117,10 +120,38 @@ function ContextBar({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
       </div>
     );
   }
-  if (tool === 'select' && selection.size > 0) {
+  if (tool === 'eraser') {
     return (
       <div class="context-bar">
-        <TextButton onClick={() => editor.setTool('node')}>Edit nodes</TextButton>
+        <NumberField
+          label="Eraser size"
+          tag="Size"
+          min={0.5}
+          max={1000}
+          value={editor.settings.eraserSize}
+          onCommit={(eraserSize) => editor.updateSettings({ eraserSize })}
+        />
+      </div>
+    );
+  }
+  if (tool === 'reference') {
+    return (
+      <div class="context-bar">
+        <TextButton primary onClick={() => editor.setTool('select')}>
+          Done moving the image
+        </TextButton>
+      </div>
+    );
+  }
+  if (tool === 'select' && selection.size > 0) {
+    const text = selection.size === 1 && editor.selected[0]?.text ? editor.selected[0] : null;
+    return (
+      <div class="context-bar">
+        {text ? (
+          <TextButton onClick={() => editor.editText(text.id)}>Edit text</TextButton>
+        ) : (
+          <TextButton onClick={() => editor.setTool('node')}>Edit nodes</TextButton>
+        )}
         <TextButton onClick={() => editor.duplicate()}>Duplicate</TextButton>
         <TextButton onClick={() => editor.deleteSelection()}>Delete</TextButton>
       </div>
@@ -150,6 +181,7 @@ export function App({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
   useEditorUpdates(editor);
   const [panel, setPanel] = useState(() => window.innerWidth >= 900);
   const [drawings, setDrawings] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const { settings, tool } = editor;
   const shiftHint = SHIFT_HINT[tool as keyof typeof SHIFT_HINT];
   const altHint = ALT_HINT[tool as keyof typeof ALT_HINT];
@@ -189,7 +221,7 @@ export function App({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
         >
           {Math.round(editor.view.zoom * 100)}%
         </button>
-        <IconButton icon="share" label="Export SVG" onClick={() => void exportSvg(editor.doc)} />
+        <IconButton icon="share" label="Export" onClick={() => setExporting(true)} />
         <IconButton icon="panel" label="Side panel" active={panel} onClick={() => setPanel(!panel)} />
       </header>
 
@@ -211,7 +243,11 @@ export function App({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
           {altHint && <Modifier editor={editor} name="alt" label={altHint} />}
           {shiftHint && <Modifier editor={editor} name="shift" label={shiftHint} />}
         </div>
-        <ContextBar editor={editor} toolbox={toolbox} />
+        {editor.editingText ? (
+          <TextEditor key={editor.editingText} editor={editor} id={editor.editingText} />
+        ) : (
+          <ContextBar editor={editor} toolbox={toolbox} />
+        )}
         <Notice editor={editor} />
       </main>
 
@@ -222,6 +258,7 @@ export function App({ editor, toolbox }: { editor: Editor; toolbox: Toolbox }) {
         </aside>
       )}
 
+      {exporting && <ExportDialog editor={editor} onClose={() => setExporting(false)} />}
       {drawings && <Drawings editor={editor} onClose={() => setDrawings(false)} />}
     </div>
   );

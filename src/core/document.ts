@@ -1,5 +1,7 @@
 import { flatten } from './bezier';
-import { type Box, type Vec, boxContains, boxesOverlap, inflate, unionBox } from './geom';
+import { roundCorners } from './corners';
+import { type Box, type Matrix, type Vec, boxContains, boxesOverlap, compose, inflate, unionBox } from './geom';
+import { type Paint, fitGradient, isGradient, transformGradient } from './paint';
 import {
   type FillRule,
   type SubPath,
@@ -7,7 +9,9 @@ import {
   nearestOnPath,
   pathBounds,
   segments,
+  transformPath,
 } from './path';
+import type { Text } from './text';
 
 /*
  * The document is an immutable tree. Edits return a new root that shares every
@@ -16,7 +20,7 @@ import {
  */
 
 export interface Style {
-  readonly fill: string | null;
+  readonly fill: Paint | null;
   readonly stroke: string | null;
   readonly strokeWidth: number;
   readonly opacity: number;
@@ -31,6 +35,21 @@ export interface Shape {
   readonly subpaths: readonly SubPath[];
   readonly fillRule: FillRule;
   readonly style: Style;
+  /** Present while a text is still editable as text; `subpaths` holds its outlines. */
+  readonly text?: Text;
+}
+
+export type BooleanOp = 'unite' | 'subtract' | 'intersect' | 'exclude';
+
+/** Picture to trace. It helps to draw but is not part of the artwork, so it is never exported. */
+export interface Reference {
+  /** Image id, see `images.ts`. */
+  readonly image: string;
+  readonly box: Box;
+  readonly opacity: number;
+  readonly visible: boolean;
+  /** Above the artwork instead of below. */
+  readonly front: boolean;
 }
 
 export interface Layer {
@@ -49,6 +68,8 @@ export interface Doc {
   readonly height: number;
   /** Bottom to top. */
   readonly layers: readonly Layer[];
+  readonly reference?: Reference;
+  readonly palette?: readonly string[];
 }
 
 export const newId = (): string => {
@@ -81,12 +102,31 @@ export const newDoc = (width = 1024, height = 768): Doc => ({
   layers: [newLayer('Layer 1')],
 });
 
+/** A gradient taken from the current style is fitted to the new shape. */
 export const newShape = (subpaths: readonly SubPath[], style: Style): Shape => ({
   id: newId(),
   group: null,
   subpaths,
   fillRule: 'nonzero',
-  style,
+  style: refitStyle(style, subpaths),
+});
+
+export function refitStyle(style: Style, subpaths: readonly SubPath[]): Style {
+  const box = isGradient(style.fill) ? pathBounds(subpaths) : null;
+  return box && isGradient(style.fill) ? { ...style, fill: fitGradient(style.fill, box) } : style;
+}
+
+/** Outline as drawn, with its rounded corners. */
+export const outlineOf = (s: Shape): readonly SubPath[] => roundCorners(s.subpaths);
+
+/** Change the geometry of a shape. A text whose outlines are edited becomes a plain path. */
+export const withPaths = ({ text: _, ...s }: Shape, subpaths: readonly SubPath[]): Shape => ({ ...s, subpaths });
+
+export const transformShape = (s: Shape, m: Matrix): Shape => ({
+  ...s,
+  subpaths: transformPath(s.subpaths, m),
+  style: isGradient(s.style.fill) ? { ...s.style, fill: transformGradient(s.style.fill, m) } : s.style,
+  ...(s.text && { text: { ...s.text, matrix: compose(m, s.text.matrix) } }),
 });
 
 /** Copies with fresh ids. Copies of a group form a new group. */
@@ -177,7 +217,7 @@ const boundsCache = new WeakMap<Shape, Box | null>();
 export function shapeBounds(s: Shape): Box | null {
   let b = boundsCache.get(s);
   if (b === undefined) {
-    b = pathBounds(s.subpaths);
+    b = pathBounds(outlineOf(s));
     boundsCache.set(s, b);
   }
   return b;
@@ -197,8 +237,9 @@ export function hitShape(s: Shape, p: Vec, tolerance: number): boolean {
   const b = shapeBounds(s);
   const reach = tolerance + (s.style.stroke ? s.style.strokeWidth / 2 : 0);
   if (!b || !boxContains(inflate(b, reach), p)) return false;
-  if (s.style.fill && containsPoint(s.subpaths, p, s.fillRule)) return true;
-  const hit = nearestOnPath(s.subpaths, p);
+  if (s.text) return true; // the gaps between letters belong to the text
+  if (s.style.fill && containsPoint(outlineOf(s), p, s.fillRule)) return true;
+  const hit = nearestOnPath(outlineOf(s), p);
   return hit !== null && hit.distance <= reach;
 }
 
@@ -210,7 +251,7 @@ export const pickShape = (doc: Doc, p: Vec, tolerance: number): Shape | undefine
 export function shapeTouchesBox(s: Shape, box: Box): boolean {
   const b = shapeBounds(s);
   if (!b || !boxesOverlap(b, box)) return false;
-  for (const sp of s.subpaths) {
+  for (const sp of outlineOf(s)) {
     for (const c of segments(sp)) {
       let a = c[0];
       for (const p of flatten(c, 0.5)) {
@@ -219,7 +260,7 @@ export function shapeTouchesBox(s: Shape, box: Box): boolean {
       }
     }
   }
-  return s.style.fill !== null && containsPoint(s.subpaths, { x: box.minX, y: box.minY }, s.fillRule);
+  return s.style.fill !== null && containsPoint(outlineOf(s), { x: box.minX, y: box.minY }, s.fillRule);
 }
 
 /** Liang-Barsky clipping test. */

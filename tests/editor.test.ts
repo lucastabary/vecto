@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'vitest';
-import { combine } from '../src/core/boolean';
+import { combine } from '../src/core/ops';
 import {
   type Shape,
   DEFAULT_STYLE,

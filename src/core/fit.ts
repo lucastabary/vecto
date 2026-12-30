@@ -10,7 +10,7 @@ import { type Anchor, type SubPath } from './path';
  * lengths). Parameters start as normalised arc length and are improved with
  * Newton steps; if the error stays too high, the run is split at the worst point.
  */
-function fitRun(points: Vec[], startTangent: Vec, endTangent: Vec, tolerance: number): Cubic[] {
+export function fitRun(points: Vec[], startTangent: Vec, endTangent: Vec, tolerance: number): Cubic[] {
   const first = points[0];
   const last = points[points.length - 1];
   if (points.length === 2) {

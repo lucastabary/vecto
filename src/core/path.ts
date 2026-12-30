@@ -23,6 +23,8 @@ export interface Anchor {
   readonly in: Vec | null;
   readonly out: Vec | null;
   readonly smooth: boolean;
+  /** Corner rounding, applied by `corners.ts`. Absent for a plain anchor. */
+  readonly radius?: number;
 }
 
 export interface SubPath {
