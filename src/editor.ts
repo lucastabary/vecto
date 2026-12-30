@@ -1,0 +1,620 @@
+import type { BooleanOp } from './core/boolean';
+import {
+  type Arrange,
+  type Doc,
+  type Layer,
+  type Shape,
+  type Style,
+  DEFAULT_STYLE,
+  addShapes,
+  allShapes,
+  arrange,
+  cloneShapes,
+  editableShapes,
+  expandGroups,
+  newId,
+  newLayer,
+  newShape,
+  selectedShapes,
+  shapeBounds,
+  shapesBounds,
+  updateLayer,
+  updateShapes,
+} from './core/document';
+import { type Box, type Matrix, type Vec, scaling, translation, vec } from './core/geom';
+import { type SubPath, insertAnchor, removeAnchors, toCorner, toSmooth, transformPath } from './core/path';
+import { type SnapTargets, collectTargets } from './core/snap';
+
+export type ToolName = 'select' | 'node' | 'pen' | 'pencil' | 'brush' | 'rect' | 'ellipse';
+
+/** Identifies an anchor: shape id, subpath index, anchor index. */
+export type NodeKey = `${string}/${number}/${number}`;
+export const nodeKey = (shape: string, sub: number, index: number): NodeKey => `${shape}/${sub}/${index}`;
+export const parseNode = (key: NodeKey): { shape: string; sub: number; index: number } => {
+  const [shape, sub, index] = key.split('/');
+  return { shape, sub: Number(sub), index: Number(index) };
+};
+
+export type Align = 'left' | 'centerX' | 'right' | 'top' | 'centerY' | 'bottom';
+
+export interface View {
+  readonly zoom: number;
+  /** Screen position, in CSS pixels, of the document origin. */
+  readonly offset: Vec;
+}
+
+export interface Settings {
+  readonly snapObjects: boolean;
+  readonly grid: boolean;
+  readonly gridStep: number;
+  /** Fingers pan instead of drawing. Turned on by the first contact of a pen. */
+  readonly fingerPans: boolean;
+}
+
+export const transformShape = (s: Shape, m: Matrix): Shape => ({
+  ...s,
+  subpaths: transformPath(s.subpaths, m),
+});
+
+const HISTORY_LIMIT = 300;
+const MIN_ZOOM = 0.05;
+const MAX_ZOOM = 64;
+
+/**
+ * Application state plus every operation the UI and the tools can perform.
+ *
+ * Document edits come in two flavours: `commit` records an undo step, while
+ * `preview` shows a transient state during a gesture. The first preview keeps
+ * the document it started from, so a whole drag ends up as one undo step and
+ * can be cancelled at any time.
+ */
+export class Editor {
+  doc: Doc;
+  tool: ToolName = 'select';
+  selection: ReadonlySet<string> = new Set();
+  nodes: ReadonlySet<NodeKey> = new Set();
+  activeLayer: string;
+  /** Style given to new shapes. */
+  style: Style = DEFAULT_STYLE;
+  view: View = { zoom: 1, offset: vec(0, 0) };
+  viewport = { width: 0, height: 0 };
+  settings: Settings = { snapObjects: true, grid: false, gridStep: 16, fingerPans: false };
+  /** On-screen modifier buttons, combined with the keyboard ones. */
+  modifiers = { shift: false, alt: false };
+
+  notice: { readonly text: string } | null = null;
+
+  private past: Doc[] = [];
+  private future: Doc[] = [];
+  private baseline: Doc | null = null;
+  private clipboard: readonly Shape[] = [];
+  private listeners = new Set<() => void>();
+
+  constructor(doc: Doc) {
+    this.doc = doc;
+    this.activeLayer = doc.layers[doc.layers.length - 1].id;
+  }
+
+  subscribe(f: () => void): () => void {
+    this.listeners.add(f);
+    return () => this.listeners.delete(f);
+  }
+
+  changed(): void {
+    for (const f of this.listeners) f();
+  }
+
+  // --- History ---------------------------------------------------------------
+
+  get canUndo(): boolean {
+    return this.past.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.future.length > 0;
+  }
+
+  /** True while a gesture shows a document that is not recorded yet. */
+  get previewing(): boolean {
+    return this.baseline !== null;
+  }
+
+  preview(doc: Doc): void {
+    this.baseline ??= this.doc;
+    this.doc = doc;
+    this.changed();
+  }
+
+  commit(doc: Doc = this.doc): void {
+    const before = this.baseline ?? this.doc;
+    this.baseline = null;
+    if (doc !== before) {
+      this.past.push(before);
+      if (this.past.length > HISTORY_LIMIT) this.past.shift();
+      this.future = [];
+    }
+    this.setDoc(doc);
+  }
+
+  cancelPreview(): void {
+    if (!this.baseline) return;
+    const doc = this.baseline;
+    this.baseline = null;
+    this.setDoc(doc);
+  }
+
+  /** Replace the document without an undo step, to clean up after a tool. */
+  amend(doc: Doc): void {
+    this.setDoc(doc);
+  }
+
+  undo(): void {
+    this.cancelPreview();
+    const doc = this.past.pop();
+    if (!doc) return;
+    this.future.push(this.doc);
+    this.setDoc(doc);
+  }
+
+  redo(): void {
+    this.cancelPreview();
+    const doc = this.future.pop();
+    if (!doc) return;
+    this.past.push(this.doc);
+    this.setDoc(doc);
+  }
+
+  load(doc: Doc): void {
+    this.past = [];
+    this.future = [];
+    this.baseline = null;
+    this.selection = new Set();
+    this.nodes = new Set();
+    this.activeLayer = doc.layers[doc.layers.length - 1].id;
+    this.setDoc(doc);
+    this.zoomToFit();
+  }
+
+  /** Install a document and drop references to things it no longer contains. */
+  private setDoc(doc: Doc): void {
+    this.doc = doc;
+    const shapes = new Map(allShapes(doc).map((s) => [s.id, s]));
+    if ([...this.selection].some((id) => !shapes.has(id))) {
+      this.selection = new Set([...this.selection].filter((id) => shapes.has(id)));
+    }
+    const nodeExists = (key: NodeKey) => {
+      const { shape, sub, index } = parseNode(key);
+      return shapes.get(shape)?.subpaths[sub]?.anchors[index] !== undefined;
+    };
+    if ([...this.nodes].some((k) => !nodeExists(k))) {
+      this.nodes = new Set([...this.nodes].filter(nodeExists));
+    }
+    if (!doc.layers.some((l) => l.id === this.activeLayer)) {
+      this.activeLayer = doc.layers[doc.layers.length - 1].id;
+    }
+    this.changed();
+  }
+
+  // --- View ------------------------------------------------------------------
+
+  toDoc(p: Vec): Vec {
+    const { zoom, offset } = this.view;
+    return vec((p.x - offset.x) / zoom, (p.y - offset.y) / zoom);
+  }
+
+  toScreen(p: Vec): Vec {
+    const { zoom, offset } = this.view;
+    return vec(p.x * zoom + offset.x, p.y * zoom + offset.y);
+  }
+
+  /** Set the zoom so that the document point `anchor` lands on the screen point `at`. */
+  setView(zoom: number, anchor: Vec, at: Vec): void {
+    const z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+    this.view = { zoom: z, offset: vec(at.x - anchor.x * z, at.y - anchor.y * z) };
+    this.changed();
+  }
+
+  zoomBy(factor: number, at = vec(this.viewport.width / 2, this.viewport.height / 2)): void {
+    this.setView(this.view.zoom * factor, this.toDoc(at), at);
+  }
+
+  panBy(d: Vec): void {
+    const { zoom, offset } = this.view;
+    this.view = { zoom, offset: vec(offset.x + d.x, offset.y + d.y) };
+    this.changed();
+  }
+
+  zoomToFit(): void {
+    const { width, height } = this.viewport;
+    if (width === 0 || height === 0) return;
+    const margin = 32;
+    const zoom = Math.min(
+      (width - 2 * margin) / this.doc.width,
+      (height - 2 * margin) / this.doc.height,
+    );
+    this.setView(zoom, vec(this.doc.width / 2, this.doc.height / 2), vec(width / 2, height / 2));
+  }
+
+  // --- Selection and tools ---------------------------------------------------
+
+  setTool(tool: ToolName): void {
+    this.tool = tool;
+    if (tool !== 'node') this.nodes = new Set();
+    this.changed();
+  }
+
+  select(ids: Iterable<string>): void {
+    this.selection = expandGroups(this.doc, new Set(ids));
+    this.nodes = new Set([...this.nodes].filter((k) => this.selection.has(parseNode(k).shape)));
+    this.changed();
+  }
+
+  selectNodes(nodes: Iterable<NodeKey>): void {
+    this.nodes = new Set(nodes);
+    this.changed();
+  }
+
+  selectAll(): void {
+    if (this.tool === 'node' && this.selection.size > 0) {
+      this.selectNodes(
+        this.selected.flatMap((s) =>
+          s.subpaths.flatMap((sp, i) => sp.anchors.map((_, j) => nodeKey(s.id, i, j))),
+        ),
+      );
+    } else {
+      this.select(editableShapes(this.doc).map((s) => s.id));
+    }
+  }
+
+  get selected(): Shape[] {
+    return selectedShapes(this.doc, this.selection);
+  }
+
+  updateSettings(patch: Partial<Settings>): void {
+    this.settings = { ...this.settings, ...patch };
+    this.changed();
+  }
+
+  setModifier(name: 'shift' | 'alt', on: boolean): void {
+    this.modifiers = { ...this.modifiers, [name]: on };
+    this.changed();
+  }
+
+  snapTargets(exclude: ReadonlySet<string> = new Set()): SnapTargets {
+    const { snapObjects, grid, gridStep } = this.settings;
+    return collectTargets(this.doc, exclude, { objects: snapObjects, grid: grid ? gridStep : 0 });
+  }
+
+  /** Show a short message to the user. */
+  notify(text: string): void {
+    this.notice = { text };
+    this.changed();
+  }
+
+  /** Layer that receives new shapes, or null when it is hidden or locked. */
+  get drawingLayer(): Layer | null {
+    const layer = this.doc.layers.find((l) => l.id === this.activeLayer);
+    return layer && layer.visible && !layer.locked ? layer : null;
+  }
+
+  /** Same as `drawingLayer`, but tells the user why nothing gets drawn. */
+  requireDrawingLayer(): Layer | null {
+    const layer = this.drawingLayer;
+    if (!layer) this.notify('The active layer is hidden or locked');
+    return layer;
+  }
+
+  // --- Operations on shapes --------------------------------------------------
+
+  private editSelection(f: (s: Shape) => Shape | null): void {
+    if (this.selection.size > 0) this.commit(updateShapes(this.doc, this.selection, f));
+  }
+
+  /** Restyle the selection, and use the same style for the next shapes. */
+  setStyle(patch: Partial<Style>, live = false): void {
+    this.style = { ...this.style, ...patch };
+    if (this.selection.size === 0) return this.changed();
+    const doc = updateShapes(this.doc, this.selection, (s) => ({ ...s, style: { ...s.style, ...patch } }));
+    if (live) this.preview(doc);
+    else this.commit(doc);
+  }
+
+  /** Style shown in the inspector: the selection's topmost shape, else the default. */
+  get currentStyle(): Style {
+    return this.selected.at(-1)?.style ?? this.style;
+  }
+
+  deleteSelection(): void {
+    if (this.tool === 'node' && this.nodes.size > 0) this.deleteNodes();
+    else this.editSelection(() => null);
+  }
+
+  transformSelection(m: Matrix): void {
+    this.editSelection((s) => transformShape(s, m));
+  }
+
+  nudge(d: Vec): void {
+    this.transformSelection(translation(d));
+  }
+
+  /** Move or resize the selection to exact bounds. */
+  setBounds(patch: Partial<{ x: number; y: number; width: number; height: number }>): void {
+    const b = shapesBounds(this.selected);
+    if (!b) return;
+    const width = b.maxX - b.minX;
+    const height = b.maxY - b.minY;
+    const sx = patch.width !== undefined && width > 0 ? patch.width / width : 1;
+    const sy = patch.height !== undefined && height > 0 ? patch.height / height : 1;
+    const d = vec((patch.x ?? b.minX) - b.minX, (patch.y ?? b.minY) - b.minY);
+    const origin = vec(b.minX, b.minY);
+    this.editSelection((s) => transformShape(transformShape(s, scaling(sx, sy, origin)), translation(d)));
+  }
+
+  arrange(how: Arrange): void {
+    if (this.selection.size > 0) this.commit(arrange(this.doc, this.selection, how));
+  }
+
+  /** Units that align and distribute move as a whole: single shapes or groups. */
+  private units(): { ids: Set<string>; box: Box }[] {
+    const units = new Map<string, Shape[]>();
+    for (const s of this.selected) {
+      const key = s.group ?? s.id;
+      units.set(key, [...(units.get(key) ?? []), s]);
+    }
+    return [...units.values()].flatMap((shapes) => {
+      const box = shapesBounds(shapes);
+      return box ? [{ ids: new Set(shapes.map((s) => s.id)), box }] : [];
+    });
+  }
+
+  private moveUnits(moves: { ids: Set<string>; by: Vec }[]): void {
+    this.commit(
+      moves.reduce(
+        (doc, { ids, by }) => updateShapes(doc, ids, (s) => transformShape(s, translation(by))),
+        this.doc,
+      ),
+    );
+  }
+
+  /** Align to the selection's bounds, or to the artboard when a single unit is selected. */
+  align(how: Align): void {
+    const units = this.units();
+    if (units.length === 0) return;
+    const ref: Box =
+      units.length > 1
+        ? shapesBounds(this.selected)!
+        : { minX: 0, minY: 0, maxX: this.doc.width, maxY: this.doc.height };
+    const offset = (b: Box): Vec => {
+      switch (how) {
+        case 'left':
+          return vec(ref.minX - b.minX, 0);
+        case 'right':
+          return vec(ref.maxX - b.maxX, 0);
+        case 'centerX':
+          return vec((ref.minX + ref.maxX - b.minX - b.maxX) / 2, 0);
+        case 'top':
+          return vec(0, ref.minY - b.minY);
+        case 'bottom':
+          return vec(0, ref.maxY - b.maxY);
+        case 'centerY':
+          return vec(0, (ref.minY + ref.maxY - b.minY - b.maxY) / 2);
+      }
+    };
+    this.moveUnits(units.map(({ ids, box }) => ({ ids, by: offset(box) })));
+  }
+
+  /** Equalise the gaps between units, leaving the two outer ones in place. */
+  distribute(axis: 'x' | 'y'): void {
+    const [lo, hi] = axis === 'x' ? (['minX', 'maxX'] as const) : (['minY', 'maxY'] as const);
+    const units = this.units().sort((a, b) => a.box[lo] + a.box[hi] - b.box[lo] - b.box[hi]);
+    if (units.length < 3) return;
+    const start = units[0].box[lo];
+    const end = units[units.length - 1].box[hi];
+    const filled = units.reduce((sum, u) => sum + u.box[hi] - u.box[lo], 0);
+    const gap = (end - start - filled) / (units.length - 1);
+    let cursor = start;
+    this.moveUnits(
+      units.map(({ ids, box }) => {
+        const d = cursor - box[lo];
+        cursor += box[hi] - box[lo] + gap;
+        return { ids, by: axis === 'x' ? vec(d, 0) : vec(0, d) };
+      }),
+    );
+  }
+
+  group(): void {
+    const id = newId();
+    if (this.selection.size > 1) this.editSelection((s) => ({ ...s, group: id }));
+  }
+
+  ungroup(): void {
+    this.editSelection((s) => ({ ...s, group: null }));
+  }
+
+  private insertCopies(shapes: readonly Shape[], offset: Vec): void {
+    const layer = this.drawingLayer;
+    if (!layer || shapes.length === 0) return;
+    const copies = cloneShapes(shapes).map((s) => transformShape(s, translation(offset)));
+    this.commit(addShapes(this.doc, layer.id, copies));
+    this.select(copies.map((s) => s.id));
+  }
+
+  duplicate(): void {
+    this.insertCopies(this.selected, vec(16, 16));
+  }
+
+  copy(): void {
+    if (this.selection.size > 0) this.clipboard = this.selected;
+  }
+
+  paste(): void {
+    this.insertCopies(this.clipboard, vec(16, 16));
+  }
+
+  /** Replace the selected shapes with their combination, styled like the bottom one. */
+  async combine(op: BooleanOp): Promise<void> {
+    const doc = this.doc;
+    const shapes = this.selected;
+    if (shapes.length < 2) return;
+    const { combine } = await import('./core/boolean');
+    if (this.doc !== doc) return; // edited while the module was loading
+    const subpaths = combine(shapes, op);
+    const [bottom] = shapes;
+    const ids = new Set(shapes.map((s) => s.id));
+    this.commit(
+      updateShapes(doc, ids, (s) =>
+        s.id === bottom.id && subpaths.length > 0 ? { ...s, subpaths, fillRule: 'nonzero' } : null,
+      ),
+    );
+  }
+
+  /** Merge into one compound path without computing intersections, or split it back. */
+  makeCompound(): void {
+    const shapes = this.selected;
+    if (shapes.length < 2) return;
+    const [bottom] = shapes;
+    this.editSelection((s) =>
+      s.id === bottom.id
+        ? { ...s, subpaths: shapes.flatMap((x) => x.subpaths), fillRule: 'evenodd' }
+        : null,
+    );
+  }
+
+  releaseCompound(): void {
+    const parts = new Map(
+      this.selected
+        .filter((s) => s.subpaths.length > 1)
+        .map((s) => [s.id, s.subpaths.map((sp) => ({ ...newShape([sp], s.style), group: s.group }))]),
+    );
+    if (parts.size === 0) return;
+    const doc: Doc = {
+      ...this.doc,
+      layers: this.doc.layers.map((l) => ({
+        ...l,
+        shapes: l.shapes.flatMap((s) => parts.get(s.id) ?? [s]),
+      })),
+    };
+    const kept = [...this.selection].filter((id) => !parts.has(id));
+    this.commit(doc);
+    this.select([...kept, ...[...parts.values()].flat().map((s) => s.id)]);
+  }
+
+  // --- Operations on nodes ---------------------------------------------------
+
+  /** Selected anchor indices, by shape id then subpath index. */
+  private nodesBySubPath(): Map<string, Map<number, Set<number>>> {
+    const out = new Map<string, Map<number, Set<number>>>();
+    for (const key of this.nodes) {
+      const { shape, sub, index } = parseNode(key);
+      if (!out.has(shape)) out.set(shape, new Map());
+      const subs = out.get(shape)!;
+      if (!subs.has(sub)) subs.set(sub, new Set());
+      subs.get(sub)!.add(index);
+    }
+    return out;
+  }
+
+  private editNodes(f: (s: SubPath, indices: Set<number>) => SubPath | null): void {
+    const nodes = this.nodesBySubPath();
+    if (nodes.size === 0) return;
+    this.commit(
+      updateShapes(this.doc, new Set(nodes.keys()), (s) => {
+        const subpaths = s.subpaths.flatMap((sp, i) => {
+          const indices = nodes.get(s.id)!.get(i);
+          const next = indices ? f(sp, indices) : sp;
+          return next ? [next] : [];
+        });
+        return subpaths.length > 0 ? { ...s, subpaths } : null;
+      }),
+    );
+  }
+
+  deleteNodes(): void {
+    this.editNodes(removeAnchors);
+    this.selectNodes([]);
+  }
+
+  setNodesSmooth(smooth: boolean): void {
+    this.editNodes((s, indices) => [...indices].reduce(smooth ? toSmooth : toCorner, s));
+  }
+
+  /** Add an anchor in the middle of each segment whose two ends are selected. */
+  subdivide(): void {
+    const added: NodeKey[] = [];
+    const nodes = this.nodesBySubPath();
+    this.editNodes((s, indices) => {
+      const n = s.anchors.length;
+      let out = s;
+      // Backwards, so that insertions do not shift the segments still to process.
+      for (let i = s.closed ? n - 1 : n - 2; i >= 0; i--) {
+        if (indices.has(i) && indices.has((i + 1) % n)) out = insertAnchor(out, i, 0.5);
+      }
+      return out;
+    });
+    for (const [id, subs] of nodes) {
+      const shape = this.selected.find((s) => s.id === id);
+      for (const sub of subs.keys()) {
+        shape?.subpaths[sub]?.anchors.forEach((_, i) => added.push(nodeKey(id, sub, i)));
+      }
+    }
+    this.selectNodes(added);
+  }
+
+  /** Close or reopen the paths that own the selected nodes. */
+  toggleClosed(): void {
+    this.editNodes((s) => (s.anchors.length > 1 ? { ...s, closed: !s.closed } : s));
+  }
+
+  // --- Layers and artboard ---------------------------------------------------
+
+  setActiveLayer(id: string): void {
+    this.activeLayer = id;
+    this.changed();
+  }
+
+  addLayer(): void {
+    const layer = newLayer(`Layer ${this.doc.layers.length + 1}`);
+    const i = this.doc.layers.findIndex((l) => l.id === this.activeLayer);
+    this.commit({ ...this.doc, layers: this.doc.layers.toSpliced(i + 1, 0, layer) });
+    this.setActiveLayer(layer.id);
+  }
+
+  deleteLayer(id: string): void {
+    if (this.doc.layers.length < 2) return;
+    this.commit({ ...this.doc, layers: this.doc.layers.filter((l) => l.id !== id) });
+  }
+
+  updateLayer(id: string, patch: Partial<Pick<Layer, 'name' | 'visible' | 'locked'>>): void {
+    this.commit(updateLayer(this.doc, id, (l) => ({ ...l, ...patch })));
+    // Hidden or locked shapes cannot stay selected.
+    const editable = new Set(editableShapes(this.doc).map((s) => s.id));
+    this.select([...this.selection].filter((s) => editable.has(s)));
+  }
+
+  moveLayer(id: string, by: 1 | -1): void {
+    const i = this.doc.layers.findIndex((l) => l.id === id);
+    const j = i + by;
+    if (i < 0 || j < 0 || j >= this.doc.layers.length) return;
+    const layers = [...this.doc.layers];
+    [layers[i], layers[j]] = [layers[j], layers[i]];
+    this.commit({ ...this.doc, layers });
+  }
+
+  moveSelectionToLayer(id: string): void {
+    const moved = this.selected;
+    if (moved.length === 0) return;
+    this.commit(addShapes(updateShapes(this.doc, this.selection, () => null), id, moved));
+    this.activeLayer = id;
+    this.select(moved.map((s) => s.id));
+  }
+
+  setArtboard(patch: Partial<Pick<Doc, 'name' | 'width' | 'height'>>): void {
+    this.commit({ ...this.doc, ...patch });
+  }
+
+  /** Bounds of the selection, or null. */
+  get selectionBounds(): Box | null {
+    const shapes = this.selected;
+    return shapes.length === 1 ? shapeBounds(shapes[0]) : shapesBounds(shapes);
+  }
+}
